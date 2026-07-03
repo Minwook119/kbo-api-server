@@ -4,7 +4,7 @@ import time
 import requests
 import uvicorn
 import pandas as pd
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from playwright.sync_api import sync_playwright
@@ -15,18 +15,61 @@ app = FastAPI(
     version="3.1.0"
 )
 
+# ── ① 레이트 리밋: IP별 분당 요청 제한 (백엔드 남용 / 유료 API 쿼터 소진 방어) ──
+#    환경변수 RATE_LIMIT_MAX 로 조정 가능(기본 100/분). 인메모리 방식(단일 인스턴스 가정).
+RATE_LIMIT_MAX = int(os.getenv("RATE_LIMIT_MAX", "100"))
+RATE_LIMIT_WINDOW = 60  # 초
+_rate_buckets: dict[str, tuple[float, int]] = {}
+
+
+@app.middleware("http")
+async def rate_limit_middleware(request: Request, call_next):
+    # Render 등 프록시 뒤에서는 X-Forwarded-For 의 첫 IP가 실제 클라이언트
+    xff = request.headers.get("x-forwarded-for")
+    ip = xff.split(",")[0].strip() if xff else (request.client.host if request.client else "unknown")
+    now = time.time()
+    win_start, count = _rate_buckets.get(ip, (now, 0))
+    if now - win_start >= RATE_LIMIT_WINDOW:
+        win_start, count = now, 0
+    count += 1
+    _rate_buckets[ip] = (win_start, count)
+    # 메모리 방어: 항목이 너무 많아지면 오래된 윈도우 정리
+    if len(_rate_buckets) > 5000:
+        cutoff = now - RATE_LIMIT_WINDOW
+        for k in [k for k, (s, _) in _rate_buckets.items() if s < cutoff]:
+            _rate_buckets.pop(k, None)
+    if count > RATE_LIMIT_MAX:
+        return JSONResponse(status_code=429, content={
+            "status": "error",
+            "message": "요청이 너무 많습니다. 잠시 후 다시 시도해 주세요.",
+            "data": []
+        })
+    return await call_next(request)
+
+
+# ── ② CORS: 기본은 전체 허용, ALLOWED_ORIGINS 환경변수로 특정 도메인만 허용하도록 제한 가능 ──
+#    예) ALLOWED_ORIGINS="https://내사이트.com,https://www.내사이트.com"
+#    (CORS 미들웨어를 마지막에 추가해 항상 가장 바깥에서 감싸도록 함 → 429 응답에도 CORS 헤더 부여)
+_origins_env = os.getenv("ALLOWED_ORIGINS", "*").strip()
+_allow_origins = ["*"] if _origins_env == "*" else [o.strip() for o in _origins_env.split(",") if o.strip()]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
+    allow_origins=_allow_origins,
+    allow_credentials=False,
+    allow_methods=["GET"],
     allow_headers=["*"],
 )
 
 
 def handle_error(e: Exception, sport_name: str):
+    # 상세 예외(스택/내부 URL/라이브러리 메시지)는 서버 로그에만 남기고,
+    # 클라이언트에는 내부 구조가 드러나지 않는 일반 메시지만 반환한다(정보 노출 방지).
     print(f"[{sport_name} API Error] {str(e)}")
-    return JSONResponse(status_code=500, content={"status": "error", "message": str(e), "data": []})
+    return JSONResponse(status_code=500, content={
+        "status": "error",
+        "message": "일시적인 오류로 데이터를 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.",
+        "data": []
+    })
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -202,6 +245,85 @@ def get_kbo_schedule():
         return {"status": "success", "data": df.to_dict(orient="records")}
     except Exception as e:
         return handle_error(e, "KBO-Schedule")
+
+
+@app.get("/api/kbo/starters")
+def get_kbo_starters(date: str):
+    """KBO 경기별 선발투수 + 개별 ERA/WHIP.
+    소스: koreabaseball.com 게임센터 AJAX(GetKboGameList → GetPitcherRecordAnalysis).
+    Playwright 불필요(가벼운 requests). date: YYYYMMDD 또는 YYYY-MM-DD.
+    반환 data: [{game_id, away_team, home_team, away:{name,era,whip}, home:{name,era,whip}}]
+    ※ KBO 게임센터는 선발 ERA·WHIP만 제공(K/BB/HR 없음) → FIP는 프런트에서 미계산(ERA 사용)."""
+    import json as _json
+
+    d = (date or "").replace("-", "")
+    if len(d) != 8 or not d.isdigit():
+        return {"status": "error", "message": "date는 YYYYMMDD 형식이어야 합니다.", "data": []}
+
+    ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/122.0.0.0"
+    ref = "https://www.koreabaseball.com/schedule/gamecenter/main.aspx"
+
+    def _leading_json(text):
+        # KBO .asmx 응답은 JSON 뒤에 오류 HTML이 붙는 경우가 있어 앞의 JSON만 파싱
+        return _json.JSONDecoder().raw_decode(text)[0]
+
+    def _num(x):
+        try:
+            return round(float(str(x).strip()), 2)
+        except (TypeError, ValueError):
+            return None
+
+    try:
+        # 1) 경기 목록(선발투수 이름/ID/팀ID 포함)
+        gl = requests.post(
+            "https://www.koreabaseball.com/ws/Main.asmx/GetKboGameList",
+            data=_json.dumps({"leId": "1", "srId": "0,9,6", "date": d}),
+            headers={"Content-Type": "application/json; charset=UTF-8", "User-Agent": ua, "Referer": ref},
+            timeout=20,
+        )
+        games = _leading_json(gl.text).get("game", []) or []
+
+        out = []
+        for g in games:
+            away_pid, home_pid = g.get("B_PIT_P_ID"), g.get("T_PIT_P_ID")
+            entry = {
+                "game_id": g.get("G_ID"),
+                "away_team": g.get("AWAY_NM"),
+                "home_team": g.get("HOME_NM"),
+                "away": {"name": (g.get("B_PIT_P_NM") or "").strip() or None, "era": None, "whip": None},
+                "home": {"name": (g.get("T_PIT_P_NM") or "").strip() or None, "era": None, "whip": None},
+            }
+            # 2) 선발 전력분석(ERA/WHIP) — 양 선발이 모두 등록됐을 때만
+            if away_pid and home_pid:
+                try:
+                    pr = requests.post(
+                        "https://www.koreabaseball.com/ws/Schedule.asmx/GetPitcherRecordAnalysis",
+                        data={
+                            "leId": "1", "srId": "0", "seasonId": str(g.get("SEASON_ID")),
+                            "awayTeamId": g.get("AWAY_ID"), "awayPitId": str(away_pid),
+                            "homeTeamId": g.get("HOME_ID"), "homePitId": str(home_pid), "groupSc": "",
+                        },
+                        headers={
+                            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+                            "X-Requested-With": "XMLHttpRequest", "User-Agent": ua, "Referer": ref,
+                        },
+                        timeout=20,
+                    )
+                    rows = _leading_json(pr.text).get("rows", []) or []
+                    # rows[0]=원정 선발, rows[1]=홈 선발 / 컬럼: [투수명, ERA, 경기, 선발평균이닝, QS, WHIP]
+                    for idx, side in ((0, "away"), (1, "home")):
+                        if idx < len(rows):
+                            cells = [c.get("Text") for c in rows[idx].get("row", [])]
+                            if len(cells) >= 6:
+                                entry[side]["era"] = _num(cells[1])
+                                entry[side]["whip"] = _num(cells[5])
+                except Exception as pe:
+                    print(f"[KBO-Starters] 선발 스탯 파싱 실패({g.get('G_ID')}): {pe}")
+            out.append(entry)
+
+        return {"status": "success", "data": out}
+    except Exception as e:
+        return handle_error(e, "KBO-Starters")
 
 
 @app.get("/api/npb/schedule")
