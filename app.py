@@ -326,6 +326,61 @@ def get_kbo_starters(date: str):
         return handle_error(e, "KBO-Starters")
 
 
+@app.get("/api/mlb/lineups")
+def get_mlb_lineups():
+    """MLB 당일 선발 라인업 — RotoWire daily-lineups 페이지 파싱 프록시.
+    RotoWire는 CORS가 없어 브라우저 직접 호출이 불가해 백엔드 경유(requests만, Playwright 불필요).
+    공식(statsapi) 라인업은 경기 1~3시간 전에야 올라오지만 RotoWire는 예상 라인업을 일찍 제공.
+    15분 캐시(_AF_CACHE 재사용). 반환 data: [{time, away:{abbr,status,pitcher:{name,hand},
+    batters:[{pos,name,bats}×9]}, home:{...}}] — status: expected(예상)/confirmed(확정)."""
+    import re as _re
+
+    cached = _cache_get("mlb_lineups", 900)
+    if cached is not None:
+        return cached
+    try:
+        ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/122.0.0.0"
+        html = requests.get(
+            "https://www.rotowire.com/baseball/daily-lineups.php",
+            headers={"User-Agent": ua}, timeout=20,
+        ).text
+
+        out = []
+        for b in html.split("lineup__box")[1:]:
+            teams = [m.strip() for m in _re.findall(r"lineup__abbr[^>]*>([^<]+)<", b)]
+            # 시간 형식(예: "1:00 PM ET")을 강제 — 프로모션 문구가 lineup__time 으로 잡히는 것 방지
+            time_m = _re.search(r"lineup__time[^>]*>\s*(\d{1,2}:\d{2}\s*[AP]M[^<]*?)\s*<", b)
+            statuses = _re.findall(r"lineup__status\s+is-(\w+)", b)
+            pitchers = _re.findall(
+                r"lineup__player-highlight-name\">\s*<a[^>]*>([^<]+)</a>\s*<span[^>]*>([RL])", b)
+            batters = _re.findall(
+                r"lineup__pos[^>]*>([^<]+)</div>\s*<a[^>]*title=\"([^\"]+)\"[^>]*>[^<]*</a>\s*<span[^>]*>([RLS])", b)
+            # 우천취소/프로모션 박스 등 라인업이 완전하지 않은 박스는 건너뜀
+            if len(teams) < 2 or len(pitchers) < 2 or len(batters) < 18:
+                continue
+
+            def _side(i):
+                return {
+                    "abbr": teams[i],
+                    "status": statuses[i] if i < len(statuses) else None,
+                    "pitcher": {"name": pitchers[i][0].strip(), "hand": pitchers[i][1]},
+                    "batters": [
+                        {"pos": p, "name": n.strip(), "bats": h}
+                        for p, n, h in batters[i * 9:(i + 1) * 9]
+                    ],
+                }
+
+            out.append({
+                "time": time_m.group(1).strip() if time_m else None,
+                "away": _side(0),  # RotoWire 박스는 원정(visit) → 홈 순서
+                "home": _side(1),
+            })
+
+        return _cache_set("mlb_lineups", {"status": "success", "count": len(out), "data": out})
+    except Exception as e:
+        return handle_error(e, "MLB-Lineups")
+
+
 @app.get("/api/npb/schedule")
 def get_npb_schedule(date: str):
     """NPB(일본 프로야구) 일정 — api-sports baseball /games 프록시.
