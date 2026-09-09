@@ -270,6 +270,126 @@ def _url(year: int, page: str) -> str:
     return f"{BASE}/bis/{year}/stats/{page}"
 
 
+def _url_en(year: int, page: str) -> str:
+    """npb.jp 영문판(선수명이 로마자) 경로."""
+    return f"{BASE}/bis/eng/{year}/stats/{page}"
+
+
+# ---------------------------------------------------------------------------
+# 로마자 -> 한글 (국립국어원 일본어 표기법)
+#   한자 이름의 '읽는 법'은 규칙으로 못 푸는데, npb.jp 영문판이 로마자를 주므로
+#   그걸 받아서 한글로 옮긴다. 핵심 규칙:
+#     · か행·た행은 어두에서 ㄱ/ㄷ, 어중에서 ㅋ/ㅌ  (東京 Tokyo -> 도쿄, 大阪 Osaka -> 오사카)
+#     · つ는 항상 '쓰',  ん은 받침 ㄴ,  촉음(っ=자음 겹침)은 받침 ㅅ
+#     · 장모음은 표기하지 않음 (Shoki -> 쇼키)
+# ---------------------------------------------------------------------------
+
+# romaji -> (어중 표기, 어두 표기). 어두가 같으면 하나만 둔다.
+_ROMAJI_KO: dict[str, tuple[str, str]] = {}
+
+
+def _reg(mapping: dict, initial: dict | None = None):
+    for k, v in mapping.items():
+        _ROMAJI_KO[k] = (v, (initial or {}).get(k, v))
+
+
+_reg({"a": "아", "i": "이", "u": "우", "e": "에", "o": "오"})
+_reg({"ka": "카", "ki": "키", "ku": "쿠", "ke": "케", "ko": "코"},
+     {"ka": "가", "ki": "기", "ku": "구", "ke": "게", "ko": "고"})
+_reg({"kya": "캬", "kyu": "큐", "kyo": "쿄"}, {"kya": "갸", "kyu": "규", "kyo": "교"})
+_reg({"ga": "가", "gi": "기", "gu": "구", "ge": "게", "go": "고"})
+_reg({"gya": "갸", "gyu": "규", "gyo": "교"})
+_reg({"sa": "사", "shi": "시", "su": "스", "se": "세", "so": "소", "si": "시"})
+_reg({"sha": "샤", "shu": "슈", "sho": "쇼", "sya": "샤", "syu": "슈", "syo": "쇼"})
+_reg({"za": "자", "ji": "지", "zu": "즈", "ze": "제", "zo": "조", "zi": "지"})
+_reg({"ja": "자", "ju": "주", "jo": "조", "jya": "자", "jyu": "주", "jyo": "조"})
+_reg({"ta": "타", "chi": "치", "tsu": "쓰", "te": "테", "to": "토", "ti": "치", "tu": "쓰"},
+     {"ta": "다", "chi": "지", "te": "데", "to": "도", "ti": "지"})
+_reg({"cha": "차", "chu": "추", "cho": "초"}, {"cha": "자", "chu": "주", "cho": "조"})
+_reg({"da": "다", "de": "데", "do": "도", "di": "지", "du": "즈"})
+_reg({"na": "나", "ni": "니", "nu": "누", "ne": "네", "no": "노"})
+_reg({"nya": "냐", "nyu": "뉴", "nyo": "뇨"})
+_reg({"ha": "하", "hi": "히", "fu": "후", "he": "헤", "ho": "호", "hu": "후"})
+_reg({"hya": "햐", "hyu": "휴", "hyo": "효"})
+_reg({"ba": "바", "bi": "비", "bu": "부", "be": "베", "bo": "보"})
+_reg({"bya": "뱌", "byu": "뷰", "byo": "뵤"})
+_reg({"pa": "파", "pi": "피", "pu": "푸", "pe": "페", "po": "포"})
+_reg({"pya": "퍄", "pyu": "퓨", "pyo": "표"})
+_reg({"ma": "마", "mi": "미", "mu": "무", "me": "메", "mo": "모"})
+_reg({"mya": "먀", "myu": "뮤", "myo": "묘"})
+_reg({"ya": "야", "yu": "유", "yo": "요"})
+_reg({"ra": "라", "ri": "리", "ru": "루", "re": "레", "ro": "로"})
+_reg({"rya": "랴", "ryu": "류", "ryo": "료"})
+_reg({"wa": "와", "wo": "오"})
+
+# 긴 것부터 시도해야 'sho'가 's'+'ho'로 쪼개지지 않는다
+_ROMAJI_KEYS = sorted(_ROMAJI_KO, key=len, reverse=True)
+_VOWELS = "aiueo"
+
+
+def _put_final(syllable: str, jong: int) -> str:
+    """한글 음절에 받침을 붙인다(이미 받침이 있으면 그대로)."""
+    code = ord(syllable) - 0xAC00
+    if not (0 <= code < 11172) or code % 28:
+        return syllable
+    return chr(0xAC00 + code + jong)
+
+
+def romaji_to_ko(word: str) -> str:
+    """로마자 한 덩어리(성 또는 이름)를 한글로. 변환 실패 시 원문 유지."""
+    s = re.sub(r"[^a-z]", "", (word or "").lower())
+    if not s:
+        return ""
+    out: list[str] = []
+    i = 0
+    while i < len(s):
+        ch = s[i]
+        # 장음 표기 'h' (Ohtani 大谷, Itoh 伊藤). 단어 첫머리(Oh~)나 끝(~oh)일 때만 장음이고,
+        # 가운데의 h는 진짜 자음이다 (Kyohei 京平 = 교헤이, Ohe 大江 = 오에).
+        if ch == "h" and out and s[i - 1] in "ou" and (i == 1 or i + 1 >= len(s) or s[i + 1] not in _VOWELS):
+            i += 1
+            continue
+        # 겹모음: 'ou/uu/oo'가 자음(또는 끝) 앞에 올 때만 장음으로 보고 하나로 줄인다.
+        #   Koutaro 耕太郎 -> 고타로, Sou 爽 -> 소  (장음)
+        #   Inoue 井上 -> 이노우에, Ishii 石井 -> 이시이  (각각 별개 음절이라 줄이면 안 됨)
+        if out and ch in _VOWELS and s[i - 1] in _VOWELS:
+            nxt = s[i + 1] if i + 1 < len(s) else ""
+            # 빈 문자열은 `in "aiueo"` 가 True 라서 단어 끝을 따로 봐야 한다
+            if (s[i - 1] + ch) in ("ou", "uu", "oo") and (not nxt or nxt not in _VOWELS):
+                i += 1
+                continue
+        # ん: 뒤에 모음이 안 오는 n (또는 b/m/p 앞의 m)
+        if ch in "nm" and out and (i + 1 >= len(s) or s[i + 1] not in _VOWELS + "y"):
+            if not (ch == "m" and (i + 1 >= len(s) or s[i + 1] not in "bmp")):
+                if ch == "n" or s[i + 1:i + 2] in ("b", "m", "p"):
+                    out[-1] = _put_final(out[-1], 4)   # 받침 ㄴ
+                    i += 1
+                    continue
+        # 촉음: 같은 자음 연속 (Hattori -> 핫토리)
+        if out and ch == s[i + 1:i + 2] and ch not in _VOWELS and ch != "n":
+            out[-1] = _put_final(out[-1], 19)          # 받침 ㅅ
+            i += 1
+            continue
+        for key in _ROMAJI_KEYS:
+            if s.startswith(key, i):
+                pair = _ROMAJI_KO[key]
+                out.append(pair[1] if not out else pair[0])
+                i += len(key)
+                break
+        else:
+            i += 1                                     # 못 읽는 글자는 건너뜀
+    return "".join(out)
+
+
+def romaji_name_to_ko(raw: str) -> str:
+    """'Murakami,Shoki' / '*Takahashi,Haruto' -> '무라카미 쇼키'."""
+    raw = (raw or "").lstrip("*").strip()
+    if not raw:
+        return ""
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    return " ".join(romaji_to_ko(p) for p in parts).strip()
+
+
 def season_year() -> int:
     """NPB 시즌은 3~11월. 1~2월엔 직전 시즌을 본다."""
     today = date.today()
@@ -392,6 +512,56 @@ def get_all_teams(year: int) -> dict[str, dict]:
 # 개인 투수
 # ---------------------------------------------------------------------------
 
+def _pitcher_key(row: dict) -> tuple:
+    """일본어판·영문판 행을 잇는 키. 이름 표기가 서로 달라 기록값으로 맞춘다.
+    (등판, 승, 패, 자책점, 방어율) 조합이면 한 팀 안에서 사실상 유일하다."""
+    return (
+        to_int(_pick(row, "登板", "G")),
+        to_int(_pick(row, "勝利", "勝", "W")),
+        to_int(_pick(row, "敗北", "敗", "L")),
+        to_int(_pick(row, "自責点", "ER")),
+        norm(_pick(row, "防御率", "ERA")),
+    )
+
+
+def _pitcher_en_names(year: int, team: str) -> dict[tuple, str]:
+    """{기록키: 'Surname,Given'} — npb.jp 영문판의 로마자 표기.
+    영문판이 없거나 실패해도 일본어 이름은 그대로 쓰므로 조용히 빈 dict 반환."""
+    try:
+        doc = _doc(_url_en(year, f"idp1_{team}.html"))
+        table = find_table(doc, "ERA")
+        if table is None:
+            return {}
+        out: dict[tuple, str] = {}
+        for row in parse_rows(table):
+            raw = norm(_pick(row, "Pitcher", "Player"))
+            if not raw or raw.lower() in ("total", "team"):
+                continue
+            out[_pitcher_key(row)] = raw.lstrip("*")
+        return out
+    except Exception as e:
+        print(f"[NPB] 영문 투수명 로드 실패({team}): {e}")
+        return {}
+
+
+_KATAKANA = re.compile(r"^[゠-ヿ々・･]+$")
+
+
+def display_name(name_ja: str, romaji: str) -> str:
+    """화면에 쓸 이름. 일본 선수는 한글 음역, 외국인 선수는 로마자 그대로.
+
+    외국인은 일본어 표기가 가타카나뿐이다(예: ウィットリー = Whitley).
+    여기에 일본어 음역 규칙을 적용하면 '히에 옷레' 같은 엉뚱한 이름이 나오므로,
+    가타카나 전용 이름은 음역하지 않고 로마자를 'Given Surname'으로 되돌려 보여 준다.
+    """
+    if not romaji:
+        return ""
+    if _KATAKANA.match(name_ja or ""):
+        parts = [p.strip() for p in romaji.split(",") if p.strip()]
+        return " ".join(reversed(parts)) if len(parts) > 1 else romaji
+    return romaji_name_to_ko(romaji)
+
+
 def get_pitchers(year: int, team: str) -> list[dict]:
     """
     팀별 개인 투수 성적.
@@ -408,6 +578,7 @@ def get_pitchers(year: int, team: str) -> list[dict]:
     if table is None:
         return out
 
+    en_by_key = _pitcher_en_names(year, team)
     for row in parse_rows(table):
         name = norm(_pick(row, "選手", "選手名"))
         if not name or name in ("計", "合計", "チーム計", "team"):
@@ -415,6 +586,7 @@ def get_pitchers(year: int, team: str) -> list[dict]:
         # npb.jp는 좌완 투수 이름 앞에 '*'를 붙인다(예: *髙橋遥人) → 표기에서 분리
         throws = "L" if name.startswith("*") else "R"
         name = name.lstrip("*")
+        name_ko = display_name(name, en_by_key.get(_pitcher_key(row), ""))
         ip = parse_ip(_pick(row, "投球回"))
         g = to_int(_pick(row, "登板", "試合"))
         h = to_int(_pick(row, "安打"))
@@ -422,6 +594,7 @@ def get_pitchers(year: int, team: str) -> list[dict]:
         ipg = (ip / g) if (ip and g) else None
         out.append({
             "name": name,
+            "name_ko": name_ko or "",
             "throws": throws,
             "team": team,
             "era": to_float(_pick(row, "防御率")),
@@ -745,7 +918,9 @@ def build_side(year: int, team: str, starter_name: str | None = None) -> dict:
     starter = find_pitcher(year, team, starter_name) if starter_name else None
     if starter:
         s_era, s_whip = starter["era"], starter["whip"]
-        s_fip, s_label, s_exact = fip_of(starter, const), starter["name"], True
+        s_fip, s_exact = fip_of(starter, const), True
+        # 한글 이름이 있으면 '한글(일본어)'로 보여 준다
+        s_label = f"{starter['name_ko']}({starter['name']})" if starter.get("name_ko") else starter["name"]
     else:
         rot = rotation_stats(pitchers, const)
         # 선발진 평균으로 폴백 (KBO에서 선발 미등록 경기에 팀 평균 쓰는 것과 동일)

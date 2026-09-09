@@ -1,5 +1,6 @@
 import io
 import os
+import re
 import time
 import requests
 import uvicorn
@@ -334,6 +335,85 @@ def get_kbo_schedule():
         return handle_error(e, "KBO-Schedule")
 
 
+KBO_TEAMS = {"두산", "삼성", "KT", "LG", "KIA", "NC", "SSG", "롯데", "한화", "키움"}
+
+
+def _kbo_ip(val) -> float:
+    """KBO 이닝 표기 -> 실수. '155' -> 155.0, '133 2/3' -> 133.667.
+    ※ 야구 이닝의 1/3·2/3를 소수로 잘못 읽으면 ERA·FIP가 전부 어긋난다."""
+    s = str(val or "").strip()
+    if not s or s in ("-", "nan"):
+        return 0.0
+    m = re.fullmatch(r"(?:(\d+)\s*)?(?:(\d)/3)?", s.replace("\xa0", " ").strip())
+    if not m or not any(m.groups()):
+        try:
+            return float(s)
+        except ValueError:
+            return 0.0
+    whole = int(m.group(1) or 0)
+    frac = int(m.group(2) or 0) / 3
+    return whole + frac
+
+
+def _kbo_league_fip_const() -> float:
+    """KBO 리그 FIP 상수 = 리그ERA - 리그 raw FIP. 팀 투수 기록 합계로 역산(3시간 캐시).
+
+    MLB 상수 3.15를 그대로 쓰면 득점 환경이 달라 어긋난다.
+    HBP는 개인 상세 페이지에 없으므로 리그 상수도 HBP를 빼고 계산해 기준을 맞춘다
+    (프런트의 MLB FIP 계산도 HBP를 쓰지 않는다)."""
+    cached = _cache_get("kbo_fip_const", ttl=3 * 3600)
+    if cached is not None:
+        return cached
+    try:
+        html = _kbo_fetch_pages(
+            {"p": "https://www.koreabaseball.com/Record/Team/Pitcher/Basic1.aspx"}, "팀명")["p"]
+        df = pd.read_html(io.StringIO(html), match="팀명")[0]
+        df = df[df["팀명"].astype(str).isin(KBO_TEAMS)]      # '합계' 행 중복 합산 방지
+        ip = sum(_kbo_ip(v) for v in df["IP"])
+        if ip <= 0:
+            return _cache_set("kbo_fip_const", 3.15)
+        hr, bb, so = float(df["HR"].sum()), float(df["BB"].sum()), float(df["SO"].sum())
+        er = float(df["ER"].sum())
+        const = round(er * 9 / ip - (13 * hr + 3 * bb - 2 * so) / ip, 3)
+        print(f"[KBO] 리그 FIP 상수 {const} (IP {ip:.1f})")
+        return _cache_set("kbo_fip_const", const)
+    except Exception as e:
+        print(f"[KBO] 리그 FIP 상수 계산 실패 → 기본값 사용: {e}")
+        return _cache_set("kbo_fip_const", 3.15)
+
+
+def _kbo_pitcher_fip(player_id) -> float | None:
+    """선수 상세 페이지(PitcherDetail)에서 IP·HR·BB·SO를 읽어 FIP 계산. 3시간 캐시."""
+    if not player_id:
+        return None
+    key = f"kbo_fip_{player_id}"
+    cached = _cache_get(key, ttl=3 * 3600)
+    if cached is not None:
+        return cached
+    try:
+        url = f"https://www.koreabaseball.com/Record/Player/PitcherDetail/Basic.aspx?playerId={player_id}"
+        resp = requests.get(url, headers={"User-Agent": _KBO_UA}, timeout=15)
+        resp.raise_for_status()
+        resp.encoding = resp.apparent_encoding or "utf-8"
+        # 시즌 기록이 두 표로 나뉘어 있다(IP·HR은 앞 표, BB·SO는 뒤 표)
+        vals: dict[str, float] = {}
+        for t in pd.read_html(io.StringIO(resp.text)):
+            if len(t) != 1:
+                continue
+            row = t.iloc[0]
+            for col in ("IP", "HR", "BB", "SO"):
+                if col in t.columns and col not in vals:
+                    vals[col] = _kbo_ip(row[col]) if col == "IP" else float(row[col] or 0)
+        ip = vals.get("IP", 0.0)
+        if ip < 5 or not {"HR", "BB", "SO"} <= vals.keys():
+            return _cache_set(key, None)
+        fip = (13 * vals["HR"] + 3 * vals["BB"] - 2 * vals["SO"]) / ip + _kbo_league_fip_const()
+        return _cache_set(key, round(fip, 2))
+    except Exception as e:
+        print(f"[KBO] 선발 FIP 계산 실패(player {player_id}): {e}")
+        return _cache_set(key, None)
+
+
 @app.get("/api/kbo/starters")
 def get_kbo_starters(date: str):
     """KBO 경기별 선발투수 + 개별 ERA/WHIP.
@@ -377,8 +457,10 @@ def get_kbo_starters(date: str):
                 "game_id": g.get("G_ID"),
                 "away_team": g.get("AWAY_NM"),
                 "home_team": g.get("HOME_NM"),
-                "away": {"name": (g.get("B_PIT_P_NM") or "").strip() or None, "era": None, "whip": None},
-                "home": {"name": (g.get("T_PIT_P_NM") or "").strip() or None, "era": None, "whip": None},
+                "away": {"name": (g.get("B_PIT_P_NM") or "").strip() or None, "era": None, "whip": None,
+                         "fip": _kbo_pitcher_fip(away_pid)},
+                "home": {"name": (g.get("T_PIT_P_NM") or "").strip() or None, "era": None, "whip": None,
+                         "fip": _kbo_pitcher_fip(home_pid)},
             }
             # 2) 선발 전력분석(ERA/WHIP) — 양 선발이 모두 등록됐을 때만
             if away_pid and home_pid:
