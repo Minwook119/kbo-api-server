@@ -174,18 +174,33 @@ _CHROMIUM_ARGS = [
 ]
 
 
+def _kbo_table_rows(html: str, needle: str) -> int:
+    """needle 이 헤더에 있는 표의 데이터 행 수. 표가 없거나 못 읽으면 0.
+
+    '표 태그가 있는지'가 아니라 '실제 데이터 행이 있는지'로 판정해야 한다.
+    일정 페이지(Schedule.aspx)는 표 뼈대만 먼저 내려오고 행은 JS로 채워지므로,
+    태그 존재만 보면 빈 표를 정상 응답으로 착각해 경기 0건이 된다.
+    """
+    try:
+        tables = pd.read_html(io.StringIO(html), match=needle)
+        return len(tables[0]) if tables else 0
+    except Exception:
+        return 0
+
+
 def _kbo_fetch_pages(urls: dict, needle: str) -> dict:
-    """{key: url} 들의 HTML을 {key: html} 로. needle 은 표 존재 확인용 문자열(예: '팀명')."""
+    """{key: url} 들의 HTML을 {key: html} 로. needle 은 표 확인용 문자열(예: '팀명')."""
     out, todo = {}, []
 
     for key, url in urls.items():
         try:
             resp = requests.get(url, headers={"User-Agent": _KBO_UA}, timeout=15)
             resp.raise_for_status()
-            # 표가 이미 렌더된 채로 왔으면 브라우저 불필요
-            if needle in resp.text and "<table" in resp.text.lower():
+            # 데이터 행까지 실려 왔을 때만 브라우저 생략(빈 표는 인정하지 않음)
+            if _kbo_table_rows(resp.text, needle) > 0:
                 out[key] = resp.text
                 continue
+            print(f"[KBO] requests 응답에 데이터 행 없음({key}) → Playwright 필요")
         except Exception as e:
             print(f"[KBO] requests 실패({key}): {e}")
         todo.append(key)
@@ -205,8 +220,19 @@ def _kbo_fetch_pages(urls: dict, needle: str) -> dict:
                 page = context.new_page()
                 for key in todo:
                     page.goto(urls[key], wait_until="domcontentloaded", timeout=25000)
-                    page.wait_for_selector(f"table:has-text('{needle}') tbody tr td", timeout=20000)
-                    out[key] = page.content()
+                    try:
+                        page.wait_for_selector(f"table:has-text('{needle}') tbody tr td", timeout=20000)
+                    except Exception as se:
+                        print(f"[KBO] 선택자 대기 실패({key}): {se}")
+                    # 선택자가 바깥 레이아웃 표에 먼저 걸려 조기 캡처될 수 있으므로,
+                    # 실제 데이터 행이 생길 때까지 재확인한다.
+                    html = page.content()
+                    for _ in range(6):
+                        if _kbo_table_rows(html, needle) > 0:
+                            break
+                        page.wait_for_timeout(1500)
+                        html = page.content()
+                    out[key] = html
             finally:
                 browser.close()
     return out
