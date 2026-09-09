@@ -9,6 +9,8 @@ from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from playwright.sync_api import sync_playwright
 
+import npb_stats as npb  # NPB(npb.jp) 팀/선수 스탯 스크레이퍼
+
 app = FastAPI(
     title="Sports Stats Scraper API",
     description="KBO(종합 전력 및 일정 통합), NPB, Soccer, Basketball 스크래핑 API",
@@ -97,8 +99,18 @@ def _cache_get(key: str, ttl: float):
 
 
 def _cache_set(key: str, value):
+    # 메모리 방어: 항목이 과하게 쌓이면 오래된 절반을 버린다(경기별 키 누적 대비)
+    if len(_AF_CACHE) > 300:
+        for k in sorted(_AF_CACHE, key=lambda k: _AF_CACHE[k][0])[:150]:
+            _AF_CACHE.pop(k, None)
     _AF_CACHE[key] = (time.time(), value)
     return value
+
+
+def _cache_stale(key: str):
+    """TTL을 무시하고 마지막 성공 값을 반환. 스크래핑 실패 시 500 대신 옛 데이터라도 주기 위함."""
+    hit = _AF_CACHE.get(key)
+    return hit[1] if hit else None
 
 
 def af_get(path: str, params: dict | None = None, timeout: int = 20) -> dict:
@@ -144,9 +156,70 @@ def _pct_to_number(val):
         return None
 
 
+# ──────────────────────────────────────────────────────────────────────────
+# KBO 페이지 수집 공통 헬퍼
+#   ① requests 로 먼저 시도 — 표가 그대로 내려오면 Chromium 을 아예 안 띄운다.
+#   ② 하나라도 못 받으면 그때만 브라우저를 1회 띄워 나머지를 처리(폴백).
+#   ③ 브라우저를 쓸 때도 이미지/폰트/CSS 를 차단해 로딩 시간과 메모리를 줄인다.
+# ──────────────────────────────────────────────────────────────────────────
+_KBO_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/122.0.0.0"
+_HEAVY_RESOURCES = {"image", "font", "media", "stylesheet"}
+_CHROMIUM_ARGS = [
+    "--disable-blink-features=AutomationControlled",
+    "--no-sandbox",
+    "--disable-dev-shm-usage",   # 컨테이너의 작은 /dev/shm 때문에 크래시하는 것 방지
+    "--disable-gpu",
+    "--disable-extensions",
+    "--blink-settings=imagesEnabled=false",
+]
+
+
+def _kbo_fetch_pages(urls: dict, needle: str) -> dict:
+    """{key: url} 들의 HTML을 {key: html} 로. needle 은 표 존재 확인용 문자열(예: '팀명')."""
+    out, todo = {}, []
+
+    for key, url in urls.items():
+        try:
+            resp = requests.get(url, headers={"User-Agent": _KBO_UA}, timeout=15)
+            resp.raise_for_status()
+            # 표가 이미 렌더된 채로 왔으면 브라우저 불필요
+            if needle in resp.text and "<table" in resp.text.lower():
+                out[key] = resp.text
+                continue
+        except Exception as e:
+            print(f"[KBO] requests 실패({key}): {e}")
+        todo.append(key)
+
+    if todo:
+        print(f"[KBO] Playwright 폴백 필요: {todo}")
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True, args=_CHROMIUM_ARGS)
+            try:
+                context = browser.new_context(user_agent=_KBO_UA)
+                context.route(
+                    "**/*",
+                    lambda route: route.abort()
+                    if route.request.resource_type in _HEAVY_RESOURCES
+                    else route.continue_(),
+                )
+                page = context.new_page()
+                for key in todo:
+                    page.goto(urls[key], wait_until="domcontentloaded", timeout=25000)
+                    page.wait_for_selector(f"table:has-text('{needle}') tbody tr td", timeout=20000)
+                    out[key] = page.content()
+            finally:
+                browser.close()
+    return out
+
+
 @app.get("/api/kbo/all")
 def get_kbo_all_stats():
-    """🌟 해결책: 단 1개의 브라우저만 켜서 모든 KBO 데이터를 백엔드에서 통합 병합 (메모리 초절약)"""
+    """KBO 팀 종합 스탯. 시즌 누적이라 하루 1회만 바뀌므로 3시간 캐시.
+    수집은 requests 우선, 실패 시에만 Chromium 1회(_kbo_fetch_pages 참조)."""
+    cached = _cache_get("kbo_all", ttl=3 * 3600)
+    if cached:
+        return cached
+
     urls = {
         "hitter1": "https://www.koreabaseball.com/Record/Team/Hitter/Basic1.aspx",
         "hitter2": "https://www.koreabaseball.com/Record/Team/Hitter/Basic2.aspx",
@@ -155,26 +228,15 @@ def get_kbo_all_stats():
         "defense": "https://www.koreabaseball.com/Record/Team/Defense/Basic.aspx"
     }
 
-    html_contents = {}
-
     try:
-        with sync_playwright() as p:
-            # 브라우저를 단 한 번만 실행하여 512MB RAM 한계를 절대 넘지 않도록 방어
-            browser = p.chromium.launch(headless=True,
-                                        args=["--disable-blink-features=AutomationControlled", "--no-sandbox"])
-            context = browser.new_context(
-                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/122.0.0.0")
-            page = context.new_page()
-
-            for key, url in urls.items():
-                page.goto(url, wait_until="domcontentloaded", timeout=25000)
-                # '팀명'이 포함된 진짜 테이블 내용이 뜰 때까지 안전하게 대기
-                page.wait_for_selector("table:has-text('팀명') tbody tr td", timeout=20000)
-                html_contents[key] = page.content()
-
-            browser.close()
+        html_contents = _kbo_fetch_pages(urls, "팀명")
     except Exception as e:
-        return handle_error(e, "KBO-All-Playwright")
+        # 수집 실패 시 500 대신 마지막 성공 데이터라도 준다(무료 인스턴스 일시 장애 대비)
+        stale = _cache_stale("kbo_all")
+        if stale:
+            print(f"[KBO-All] 수집 실패 → 캐시(stale) 반환: {e}")
+            return stale
+        return handle_error(e, "KBO-All-Fetch")
 
     try:
         # 1. 투수 기록 베이스 (승, 패, ERA, WHIP, 탈삼진, 볼넷 등)
@@ -207,30 +269,25 @@ def get_kbo_all_stats():
         merged = pd.merge(merged, df_r, on="team", how="inner")
         merged = pd.merge(merged, df_d, on="team", how="inner")
 
-        return {"status": "success", "data": merged.to_dict(orient="records")}
+        return _cache_set("kbo_all", {"status": "success", "data": merged.to_dict(orient="records")})
     except Exception as e:
+        stale = _cache_stale("kbo_all")
+        if stale:
+            print(f"[KBO-All] 파싱 실패 → 캐시(stale) 반환: {e}")
+            return stale
         return handle_error(e, "KBO-All-Parsing")
 
 
 @app.get("/api/kbo/schedule")
 def get_kbo_schedule():
-    """KBO 일정 크롤링 (독립된 단일 브라우저 구동으로 메모리 부담 최소화)"""
+    """KBO 일정. 10분 캐시 + requests 우선 수집(실패 시에만 Chromium)."""
+    cached = _cache_get("kbo_schedule", ttl=600)
+    if cached:
+        return cached
+
     url = "https://www.koreabaseball.com/Schedule/Schedule.aspx"
     try:
-        html_content = ""
-        with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True,
-                                        args=["--disable-blink-features=AutomationControlled", "--no-sandbox"])
-            context = browser.new_context(
-                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/122.0.0.0")
-            page = context.new_page()
-            try:
-                page.goto(url, wait_until="domcontentloaded", timeout=25000)
-                page.wait_for_selector("table:has-text('구장') tbody tr td", timeout=20000)
-                html_content = page.content()
-            finally:
-                browser.close()
-
+        html_content = _kbo_fetch_pages({"schedule": url}, "구장")["schedule"]
         tables = pd.read_html(io.StringIO(html_content), match="구장")
         if not tables:
             raise ValueError("일정 테이블을 찾을 수 없습니다.")
@@ -242,8 +299,12 @@ def get_kbo_schedule():
         df = df.fillna("")
         col_mapping = {"날짜": "date", "시간": "time", "경기": "game", "중계방송": "broadcast", "구장": "stadium", "비고": "note"}
         df = df.rename(columns=col_mapping)
-        return {"status": "success", "data": df.to_dict(orient="records")}
+        return _cache_set("kbo_schedule", {"status": "success", "data": df.to_dict(orient="records")})
     except Exception as e:
+        stale = _cache_stale("kbo_schedule")
+        if stale:
+            print(f"[KBO-Schedule] 실패 → 캐시(stale) 반환: {e}")
+            return stale
         return handle_error(e, "KBO-Schedule")
 
 
@@ -383,22 +444,44 @@ def get_mlb_lineups():
 
 @app.get("/api/npb/schedule")
 def get_npb_schedule(date: str):
-    """NPB(일본 프로야구) 일정 — api-sports baseball /games 프록시.
-    키는 환경변수(API_SPORTS_KEY/API_FOOTBALL_KEY)에서만 주입하여 클라이언트 노출을 막는다.
-    프런트가 소비하는 필드(home/away)만 추려서 NPB(일본) 경기로 필터링해 반환한다."""
+    """NPB 일정/결과 — 1순위 npb.jp 크롤링, 실패 시 api-sports 폴백.
+    npb.jp 날짜별 페이지(/bis/{year}/games/gm{YYYYMMDD}.html)는 예정·종료 경기를 모두 담고
+    구장/시간/스코어까지 주므로 평상시엔 유료 쿼터를 전혀 쓰지 않는다.
+    팀 식별은 팀명이 아니라 로고 파일명(logo_{코드}_l.gif)에서 뽑아 표기 흔들림에 강하다.
+    date: YYYY-MM-DD 또는 YYYYMMDD.
+    반환 data: [{home, away, home_code, away_code, home_ja, away_ja,
+                 stadium, time, score_home, score_away, status, league, country, date}]"""
+    npb_ok = False          # npb.jp 파싱 자체가 성공했는지(0건이어도 True)
+    try:
+        games = npb.get_games(date)
+        npb_ok = True
+        if games:
+            return {"status": "success", "source": "NPB.jp", "data": games}
+        # 0건이면 '진짜 휴식일'일 수도, npb.jp 구조 변경으로 파싱이 깨진 것일 수도 있다.
+        # 후자를 조용히 넘기면 일정이 통째로 사라지므로 폴백으로 교차 확인한다.
+        print("[NPB-Schedule] npb.jp 0건 → api-sports 교차 확인")
+    except ValueError as ve:
+        # 날짜 형식 오류는 폴백해도 똑같이 실패하므로 바로 알려준다
+        return {"status": "error", "message": str(ve), "data": []}
+    except Exception as e:
+        print(f"[NPB-Schedule] npb.jp 실패 → api-sports 폴백: {e}")
+
+    # ── 폴백: api-sports baseball /games (유료 쿼터 소모) ──────────────────
     try:
         if not API_SPORTS_KEY:
             raise RuntimeError("API_SPORTS_KEY/API_FOOTBALL_KEY 미설정")
+        d = str(date or "")
+        if len(d) == 8 and d.isdigit():          # YYYYMMDD -> YYYY-MM-DD
+            d = f"{d[:4]}-{d[4:6]}-{d[6:]}"
         resp = requests.get(
             f"{API_BASEBALL_BASE}/games",
-            params={"date": date, "timezone": "Asia/Seoul"},
+            params={"date": d, "timezone": "Asia/Seoul"},
             headers={"x-apisports-key": API_SPORTS_KEY, "Accept": "application/json"},
             timeout=20,
         )
         resp.raise_for_status()
         payload = resp.json()
         errors = payload.get("errors")
-        # api-sports 는 errors 를 {} 또는 [] 로 주며, 비어있지 않으면 실패(쿼터/키 등)
         if errors and (isinstance(errors, dict) and errors or isinstance(errors, list) and errors):
             raise RuntimeError(f"api-sports baseball errors: {errors}")
 
@@ -411,15 +494,108 @@ def get_npb_schedule(date: str):
             if "NPB" not in lname and "JAPAN" not in cname:
                 continue
             teams = g.get("teams") or {}
+            home_nm = (teams.get("home") or {}).get("name") or "미정"
+            away_nm = (teams.get("away") or {}).get("name") or "미정"
+            hc, ac = npb.team_from_name(home_nm), npb.team_from_name(away_nm)
+            scores = g.get("scores") or {}
+            # npb.jp 경로와 키·값을 맞춰, 프런트가 소스에 따라 분기하지 않도록 한다
+            st_long = str((g.get("status") or {}).get("long") or "")
+            if "Finished" in st_long or "Final" in st_long:
+                st_ko = "종료"
+            elif "Postponed" in st_long or "Cancel" in st_long:
+                st_ko = "취소"
+            elif "Not Started" in st_long or "Scheduled" in st_long:
+                st_ko = "예정"
+            else:
+                st_ko = "진행중" if st_long else None
             games.append({
-                "home": (teams.get("home") or {}).get("name") or "미정",
-                "away": (teams.get("away") or {}).get("name") or "미정",
+                "home": npb.TEAMS[hc][0] if hc else home_nm,
+                "away": npb.TEAMS[ac][0] if ac else away_nm,
+                "home_code": hc,
+                "away_code": ac,
+                "home_ja": npb.TEAMS[hc][1] if hc else None,
+                "away_ja": npb.TEAMS[ac][1] if ac else None,
+                "stadium": None,
+                "time": None,
+                "score_home": (scores.get("home") or {}).get("total"),
+                "score_away": (scores.get("away") or {}).get("total"),
+                "status": st_ko,
                 "league": league.get("name"),
                 "country": country.get("name"),
+                "date": d,
             })
-        return {"status": "success", "data": games}
+        return {"status": "success", "source": "api-sports", "data": games}
     except Exception as e:
+        # npb.jp 파싱이 정상이었는데 0건이었다면 '경기 없는 날'이 맞다.
+        # (api-sports 무료 플랜은 오늘 전후 며칠만 조회돼서 과거·미래 날짜는 늘 실패한다)
+        if npb_ok:
+            print(f"[NPB-Schedule] 폴백 실패({e}) -> npb.jp 기준 경기 없는 날로 처리")
+            return {"status": "success", "source": "NPB.jp", "data": []}
         return handle_error(e, "NPB-Schedule")
+
+# ──────────────────────────────────────────────────────────────────────────
+# NPB 세부 스탯 — 소스: npb.jp (공식 API 없음 → 정적 HTML 파싱)
+#   Playwright 불필요(정적 페이지) & 외부 유료 쿼터 소모 없음.
+#   시즌 누적 스탯은 하루 1회만 바뀌므로 npb_stats 내부에서 3시간 캐시.
+#   ※ npb.jp 는 2차 이용 금지 문구가 있으므로 저빈도 호출 + 화면에 출처 표기 권장.
+# ──────────────────────────────────────────────────────────────────────────
+
+@app.get("/api/npb/matchup")
+def get_npb_matchup(home: str, away: str,
+                    home_starter: str | None = None,
+                    away_starter: str | None = None,
+                    year: int | None = None):
+    """NPB 경기 하나의 세부 스탯(양팀 선발/타격/불펜/수비).
+    home·away 는 팀 코드(g/t/db/c/s/d/h/f/b/e/l/m) 또는 팀명(영문·일본어) 모두 허용.
+    home_starter/away_starter 는 선발투수명(부분일치, 예: '村上') — 생략 시 선발진 평균.
+    반환 data 의 키가 프런트 입력칸과 1:1 대응된다."""
+    try:
+        h = (home or "").strip().lower()
+        a = (away or "").strip().lower()
+        h = h if h in npb.TEAMS else npb.team_from_name(home)
+        a = a if a in npb.TEAMS else npb.team_from_name(away)
+        if not h or not a:
+            return {"status": "error", "message": "팀을 식별하지 못했습니다.", "data": []}
+        if h == a:
+            return {"status": "error", "message": "홈/원정이 같은 팀입니다.", "data": []}
+
+        data = npb.build_matchup(year or npb.season_year(), h, a, home_starter, away_starter)
+        return {"status": "success", "data": data}
+    except Exception as e:
+        return handle_error(e, "NPB-Matchup")
+
+
+@app.get("/api/npb/teams")
+def get_npb_teams(year: int | None = None):
+    """NPB 12팀 시즌 스탯(전적/OPS/홈런/도루/득점/ERA/WHIP/실책)."""
+    try:
+        data = npb.get_all_teams(year or npb.season_year())
+        return {"status": "success", "data": list(data.values())}
+    except Exception as e:
+        return handle_error(e, "NPB-Teams")
+
+
+@app.get("/api/npb/pitchers")
+def get_npb_pitchers(team: str, year: int | None = None, starters_only: bool = False):
+    """팀 투수 명단 — 프런트 '선발투수 선택' 드롭다운 채우기용."""
+    try:
+        code = (team or "").strip().lower()
+        code = code if code in npb.TEAMS else npb.team_from_name(team)
+        if not code:
+            return {"status": "error", "message": "팀을 식별하지 못했습니다.", "data": []}
+
+        y = year or npb.season_year()
+        pitchers = npb.get_pitchers(y, code)
+        const = npb.league_fip_constant(y, npb.TEAMS[code][2])
+        if starters_only:
+            pitchers = [p for p in pitchers if p["is_starter"]]
+        pitchers.sort(key=lambda p: p["innings"] or 0, reverse=True)
+
+        return {"status": "success", "data": [
+            {**p, "fip": npb.fip_of(p, const)} for p in pitchers
+        ]}
+    except Exception as e:
+        return handle_error(e, "NPB-Pitchers")
 
 
 # 2026 FIFA 월드컵 식별자 (FIFA 공식 데이터 API 기준: 월드컵=17, 2026 시즌=285023)
