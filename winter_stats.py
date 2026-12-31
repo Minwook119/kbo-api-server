@@ -172,7 +172,7 @@ def winter_schedule(league: Literal["kbl", "nba", "kovo", "wkovo"], day: date):
 
 
 # The public fixture list supplies the G101 rounds for a KST date. Cache only
-# normalized, whole-game totals, never odds or account information.
+# the pregame prices and lines for the supported leagues.
 BETMAN = "https://www.betman.co.kr"
 BETMAN_LEAGUES = {"kbl": "KBL", "nba": "NBA", "kovo": "KOVO남", "wkovo": "KOVO여"}
 
@@ -203,6 +203,45 @@ def _team_key(name):
     return "".join((name or "").lower().split())
 
 
+def _prices(g, keys):
+    from math import isfinite
+    fields = ("winAllot", "drawAllot", "loseAllot") if len(keys) == 3 else ("winAllot", "loseAllot")
+    try:
+        odds = [float(g[field]) for field in fields]
+        if all(isfinite(v) and v > 1 for v in odds):
+            return dict(zip(keys, odds))
+    except (ValueError, TypeError, KeyError, OverflowError):
+        pass
+    return None
+
+
+def _market(g):
+    # A positive handicap is added to the HOME score (sets in volleyball).
+    basket = g["leagueShortName"] in ("NBA", "KBL")
+    market = (g.get("betTypNm"), g.get("winTxt"), g.get("loseTxt"))
+    line, opposite = float(g["winHandi"]), float(g["loseHandi"])
+    if (basket and market == ("승N패", "승", "패") and str(g.get("drawTxt")) == "5"
+            and line == opposite == 0):
+        odds = _prices(g, ("home", "close", "away"))
+        return ("fiveOdds", odds) if odds else None
+    if g.get("drawTxt") not in ("-", "", None) or float(g.get("drawAllot") or 0) != 0:
+        return None
+    if market == ("일반 언더오버", "언더", "오버"):
+        if 50 < line < 400 and line == opposite and line * 2 % 1 == 0:
+            return "total", dict(line=line, totalOdds=_prices(g, ("under", "over")))
+        return None
+    odds = _prices(g, ("home", "away"))
+    if not odds:
+        return None
+    if market == ("일반 승패", "승", "패") and line == opposite == 0:
+        return "winnerOdds", odds
+    spread = "일반 소수핸디캡" if basket else "일반 세트핸디캡"
+    if (market == (spread, "승", "패") and line == -opposite and abs(line) % 1 == .5
+            and (abs(line) < 100 if basket else abs(line) in (1.5, 2.5))):
+        return line, dict(line=line, **odds)
+    return None
+
+
 @lru_cache(maxsize=32)
 def _round_lines(number, period):
     schedule = _betman("/buyPsblGame/gameInfoInq.do", gmId="G101", gmTs=number,
@@ -211,18 +250,17 @@ def _round_lines(number, period):
     for raw in schedule["datas"]:
         g = dict(zip(schedule["keys"], raw))
         if (g.get("leagueShortName") not in BETMAN_LEAGUES.values()
-                or g.get("betTypNm") != "일반 언더오버"
-                or g.get("winTxt") != "언더" or g.get("loseTxt") != "오버"
+                or g.get("gameSubject")
                 or g.get("live") != "N" or str(g.get("gameReject")) != "0"
                 or str(g.get("buyReject")) != "0" or g.get("unsetSchedule") == "Y"):
             continue
         try:
-            line = float(g["winHandi"])
-            if not (50 < line < 400 and line == float(g["loseHandi"]) and line * 2 % 1 == 0):
+            quote = _market(g)
+            if not quote:
                 continue
             when = datetime.fromtimestamp(g["gameDate"] / 1000, KST)
             rows.append((g["leagueShortName"], when.strftime("%Y-%m-%d %H:%M"),
-                         _team_key(g["homeName"]), _team_key(g["awayName"]), line))
+                         _team_key(g["homeName"]), _team_key(g["awayName"]), quote))
         except (ValueError, TypeError, KeyError, OverflowError, OSError):
             continue
     return datetime.now(KST).isoformat(timespec="minutes"), rows
@@ -233,7 +271,8 @@ def winter_line(league: Literal["kbl", "nba", "kovo", "wkovo"], day: date, game_
     today = datetime.now(KST).date()
     if not 2020 <= day.year <= today.year + 1:
         raise HTTPException(422, "지원하지 않는 시즌입니다.")
-    result = dict(league=league, day=day, gameId=game_id, line=None)
+    result = dict(league=league, day=day, gameId=game_id, line=None, winnerOdds=None, totalOdds=None,
+                  fiveOdds=None, handicaps=[])
     try:
         games = summarize(league, day, _daum(league, day, today))
         game = next((g for g in games if g["gameId"] == game_id), None)
@@ -245,20 +284,32 @@ def winter_line(league: Literal["kbl", "nba", "kovo", "wkovo"], day: date, game_
         target = f"{day} {game['time']}"
         code = BETMAN_LEAGUES[league]
         period = int(time() // 180)
-        matches = []
+        matches = {}
         for lg, number in _rounds(day, period):
             if lg != code:
                 continue
             checked, rows = _round_lines(number, period)
             for name, when, home, away, value in rows:
                 if name == code and when == target and home.startswith(h) and away.startswith(a):
-                    matches.append(dict(line=value, round=number, checkedAt=checked))
+                    kind, quote = value
+                    matches.setdefault((number, checked), {}).setdefault(kind, []).append(quote)
+        # Do not combine rounds. Keep each distinct handicap, omit ambiguous prices.
         if len(matches) == 1:
-            result.update(matches[0])
+            (number, checked), markets = next(iter(matches.items()))
+            result.update(round=number, checkedAt=checked)
+            for kind, quotes in markets.items():
+                if len(quotes) != 1:
+                    continue
+                if kind == "total":
+                    result.update(quotes[0])
+                elif isinstance(kind, float):
+                    result["handicaps"].append(quotes[0])
+                else:
+                    result[kind] = quotes[0]
         return result
     except FETCH_ERRORS as exc:
         logger.warning("winter line league=%s day=%s error=%s", league, day, type(exc).__name__)
-        raise HTTPException(502, "기준점을 확인할 수 없습니다.") from exc
+        raise HTTPException(502, "기준점과 배당을 확인할 수 없습니다.") from exc
 
 
 # Optional details are fetched only for the selected game. Missing data never
