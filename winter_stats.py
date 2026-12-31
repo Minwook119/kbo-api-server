@@ -3,11 +3,15 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
 from time import time
-from typing import Literal
+from typing import Annotated, Literal
+from threading import Lock
+import hashlib
+import hmac
 
 import logging
 import requests
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request, Response
+from pydantic import BaseModel, Field
 
 router = APIRouter()
 logger = logging.getLogger("uvicorn.error")
@@ -266,50 +270,161 @@ def _round_lines(number, period):
     return datetime.now(KST).isoformat(timespec="minutes"), rows
 
 
-@router.get("/api/winter/line")
-def winter_line(league: Literal["kbl", "nba", "kovo", "wkovo"], day: date, game_id: int):
-    today = datetime.now(KST).date()
-    if not 2020 <= day.year <= today.year + 1:
-        raise HTTPException(422, "지원하지 않는 시즌입니다.")
-    result = dict(league=league, day=day, gameId=game_id, line=None, winnerOdds=None, totalOdds=None,
-                  fiveOdds=None, handicaps=[])
+def collect_quote(league, day, game, period):
+    """Collector only. The public read route never has to contact Betman."""
+    h, a = (_team_key(game[key]["name"]) for key in ("home", "away"))
+    if not h or not a or h == a:
+        return None
+    target = f"{day} {game['time']}"
+    code = BETMAN_LEAGUES[league]
+    matches = {}
+    for lg, number in _rounds(day, period):
+        if lg != code:
+            continue
+        checked, rows = _round_lines(number, period)
+        for name, when, home, away, value in rows:
+            if name == code and when == target and home.startswith(h) and away.startswith(a):
+                kind, quote = value
+                matches.setdefault((number, checked), {}).setdefault(kind, []).append(quote)
+    if len(matches) != 1:
+        return None
+    (number, checked), markets = next(iter(matches.items()))
+    result = dict(round=number, checkedAt=checked, handicaps=[])
+    for kind, quotes in markets.items():
+        if len(quotes) != 1:
+            continue
+        if kind == "total":
+            result.update(quotes[0])
+        elif isinstance(kind, float):
+            result["handicaps"].append(quotes[0])
+        else:
+            result[kind] = quotes[0]
+    return result
+
+
+# Only the digest of a random 256-bit token is deployed. The token is kept
+# encrypted by the operator's Windows account and sent over TLS in a header.
+COLLECTOR_DIGEST = "f7d03e6c9c8f09aa1e6132437d8a0647c78c88ce3f83486c76c8977a0b2ebfed"
+MAX_AGE = timedelta(minutes=15)
+League = Literal["kbl", "nba", "kovo", "wkovo"]
+Price = Annotated[float, Field(gt=1, lt=10000, allow_inf_nan=False)]
+
+
+class Winner(BaseModel):
+    home: Price
+    away: Price
+
+
+class Spread(Winner):
+    line: float = Field(gt=-100, lt=100)
+
+
+class Total(BaseModel):
+    under: Price
+    over: Price
+
+
+class Five(Winner):
+    close: Price
+
+
+class Quote(BaseModel):
+    league: League
+    day: date
+    gameId: int = Field(gt=0)
+    home: str = Field(min_length=1, max_length=64)
+    away: str = Field(min_length=1, max_length=64)
+    start: datetime
+    checkedAt: datetime
+    round: int = Field(gt=0)
+    line: float | None = Field(default=None, gt=50, lt=400)
+    winnerOdds: Winner | None = None
+    totalOdds: Total | None = None
+    fiveOdds: Five | None = None
+    handicaps: list[Spread] = Field(default_factory=list, max_length=20)
+
+    def valid(self, now):
+        if self.start.tzinfo is None or self.checkedAt.tzinfo is None:
+            return False
+        volleyball = self.league in ("kovo", "wkovo")
+        return (self.start.astimezone(KST).date() == self.day and self.home != self.away
+                and now - timedelta(days=8) <= self.start <= now + timedelta(days=4)
+                and now - timedelta(days=8) <= self.checkedAt <= now + timedelta(minutes=2)
+                and (self.line is None or self.line * 2 % 1 == 0)
+                and (not self.totalOdds or self.line is not None)
+                and (not self.fiveOdds or not volleyball)
+                and len({s.line for s in self.handicaps}) == len(self.handicaps)
+                and all(abs(s.line) % 1 == .5 and (not volleyball or abs(s.line) in (1.5, 2.5))
+                        for s in self.handicaps))
+
+
+class Batch(BaseModel):
+    sentAt: int
+    games: list[Quote] = Field(min_length=1, max_length=500)
+
+
+# Single Uvicorn process. Replace the entire table atomically. On a restart
+# the PC restores it at the next update, including recent completed matches.
+_snapshot = (0, {})
+_snapshot_lock = Lock()
+
+
+@router.post("/api/winter/quotes", include_in_schema=False)
+async def receive_quotes(request: Request):
+    global _snapshot
+    scheme, _, token = request.headers.get("authorization", "").partition(" ")
+    if scheme.lower() != "bearer" or not hmac.compare_digest(
+            hashlib.sha256(token.encode()).hexdigest(), COLLECTOR_DIGEST):
+        raise HTTPException(401, "인증 실패")
+    body = bytearray()
+    async for part in request.stream():
+        if len(body) + len(part) > 512000:
+            raise HTTPException(413, "자료 크기 초과")
+        body.extend(part)
     try:
-        games = summarize(league, day, _daum(league, day, today))
-        game = next((g for g in games if g["gameId"] == game_id), None)
-        if not game or game["time"] == "미정":
-            return result
-        h, a = (_team_key(game[key]["name"]) for key in ("home", "away"))
-        if not h or not a or h == a:
-            return result
-        target = f"{day} {game['time']}"
-        code = BETMAN_LEAGUES[league]
-        period = int(time() // 180)
-        matches = {}
-        for lg, number in _rounds(day, period):
-            if lg != code:
-                continue
-            checked, rows = _round_lines(number, period)
-            for name, when, home, away, value in rows:
-                if name == code and when == target and home.startswith(h) and away.startswith(a):
-                    kind, quote = value
-                    matches.setdefault((number, checked), {}).setdefault(kind, []).append(quote)
-        # Do not combine rounds. Keep each distinct handicap, omit ambiguous prices.
-        if len(matches) == 1:
-            (number, checked), markets = next(iter(matches.items()))
-            result.update(round=number, checkedAt=checked)
-            for kind, quotes in markets.items():
-                if len(quotes) != 1:
-                    continue
-                if kind == "total":
-                    result.update(quotes[0])
-                elif isinstance(kind, float):
-                    result["handicaps"].append(quotes[0])
-                else:
-                    result[kind] = quotes[0]
+        batch = Batch.model_validate_json(body)
+    except ValueError:
+        raise HTTPException(422, "배당 자료 형식 오류") from None
+    now = datetime.now(KST)
+    games = {(g.league, g.day, g.gameId): g for g in batch.games}
+    if (abs(now.timestamp() - batch.sentAt) > 180 or len(games) != len(batch.games)
+            or not all(g.valid(now) for g in games.values())):
+        raise HTTPException(422, "수집 시각 또는 경기 자료 오류")
+    with _snapshot_lock:
+        if batch.sentAt < _snapshot[0]:
+            raise HTTPException(409, "이전 자료")
+        _snapshot = batch.sentAt, games
+    return {"accepted": len(games)}
+
+
+@router.get("/api/winter/line")
+def winter_line(league: League, day: date, game_id: int, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    now = datetime.now(KST)
+    if not 2020 <= day.year <= now.year + 1:
+        raise HTTPException(422, "지원하지 않는 시즌입니다.")
+    result = dict(league=league, day=day, gameId=game_id, line=None, winnerOdds=None,
+                  totalOdds=None, fiveOdds=None, handicaps=[])
+    g = _snapshot[1].get((league, day, game_id))
+    if not g:
         return result
+    # A pregame quote cannot become a final price just by aging.
+    archived = g.checkedAt >= g.start and now >= g.start
+    if now - g.checkedAt > (timedelta(days=7) if archived else MAX_AGE):
+        return result
+    try:
+        games = summarize(league, day, _daum(league, day, now.date()))
+        game = next((match for match in games if match["gameId"] == game_id), None)
     except FETCH_ERRORS as exc:
-        logger.warning("winter line league=%s day=%s error=%s", league, day, type(exc).__name__)
-        raise HTTPException(502, "기준점과 배당을 확인할 수 없습니다.") from exc
+        raise HTTPException(502, "경기 일정을 확인할 수 없습니다.") from exc
+    if (not game or game["time"] != g.start.astimezone(KST).strftime("%H:%M")
+            or game["home"]["name"] != g.home or game["away"]["name"] != g.away):
+        return result
+    result.update(g.model_dump(include={"line", "winnerOdds", "totalOdds", "fiveOdds",
+                                       "handicaps", "round"}))
+    result.update(checkedAt=g.checkedAt.astimezone(KST).isoformat(timespec="minutes"),
+                  source="betman", archived=archived)
+    return result
 
 
 # Optional details are fetched only for the selected game. Missing data never
@@ -626,4 +741,3 @@ def npb_linescore(day: date, game_id: int):
         return out
     except FETCH_ERRORS as exc:
         raise HTTPException(502, "이닝별 기록을 확인할 수 없습니다.") from exc
-
