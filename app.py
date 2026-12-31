@@ -10,6 +10,7 @@ from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from playwright.sync_api import sync_playwright
 
+from winter_stats import router as winter_router
 import npb_stats as npb  # NPB(npb.jp) 팀/선수 스탯 스크레이퍼
 
 app = FastAPI(
@@ -17,6 +18,8 @@ app = FastAPI(
     description="KBO(종합 전력 및 일정 통합), NPB, Soccer, Basketball 스크래핑 API",
     version="3.1.0"
 )
+
+app.include_router(winter_router)
 
 # ── ① 레이트 리밋: IP별 분당 요청 제한 (백엔드 남용 / 유료 API 쿼터 소진 방어) ──
 #    환경변수 RATE_LIMIT_MAX 로 조정 가능(기본 100/분). 인메모리 방식(단일 인스턴스 가정).
