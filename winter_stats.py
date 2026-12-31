@@ -170,6 +170,97 @@ def winter_schedule(league: Literal["kbl", "nba", "kovo", "wkovo"], day: date):
     raise HTTPException(502, "두 일정 제공처 모두 응답하지 않습니다.")
 
 
+
+# The public fixture list supplies the G101 rounds for a KST date. Cache only
+# normalized, whole-game totals, never odds or account information.
+BETMAN = "https://www.betman.co.kr"
+BETMAN_LEAGUES = {"kbl": "KBL", "nba": "NBA", "kovo": "KOVO남", "wkovo": "KOVO여"}
+
+
+def _betman(path, **params):
+    headers = {**HEADERS, "X-Requested-With": "XMLHttpRequest", "Referer": BETMAN + "/"}
+    payload = {**params, "_sbmInfo": {"_sbmInfo": {"debugMode": "false"}}}
+    # These two read-only queries can be repeated once on a dropped connection.
+    for attempt in range(2):
+        try:
+            response = requests.post(BETMAN + path, headers=headers, json=payload, timeout=(2, 4))
+            response.raise_for_status()
+            return response.json()
+        except requests.ConnectionError as exc:
+            if attempt or isinstance(exc, requests.exceptions.SSLError):
+                raise
+
+
+@lru_cache(maxsize=32)
+def _rounds(day, period):
+    feed = _betman("/matchinfo/inqMainLivescreMchList.do", schDate=day.strftime("%Y.%m.%d"))
+    return tuple(sorted({(g["LEAG_NM"], int(g["GM_TS"])) for g in feed["gameData"]
+                         if g.get("GM_ID") == "G101" and g.get("GM_TS")
+                         and g.get("LEAG_NM") in BETMAN_LEAGUES.values()}))
+
+
+def _team_key(name):
+    return "".join((name or "").lower().split())
+
+
+@lru_cache(maxsize=32)
+def _round_lines(number, period):
+    schedule = _betman("/buyPsblGame/gameInfoInq.do", gmId="G101", gmTs=number,
+                       gameYear="")["compSchedules"]
+    rows = []
+    for raw in schedule["datas"]:
+        g = dict(zip(schedule["keys"], raw))
+        if (g.get("leagueShortName") not in BETMAN_LEAGUES.values()
+                or g.get("betTypNm") != "일반 언더오버"
+                or g.get("winTxt") != "언더" or g.get("loseTxt") != "오버"
+                or g.get("live") != "N" or str(g.get("gameReject")) != "0"
+                or str(g.get("buyReject")) != "0" or g.get("unsetSchedule") == "Y"):
+            continue
+        try:
+            line = float(g["winHandi"])
+            if not (50 < line < 400 and line == float(g["loseHandi"]) and line * 2 % 1 == 0):
+                continue
+            when = datetime.fromtimestamp(g["gameDate"] / 1000, KST)
+            rows.append((g["leagueShortName"], when.strftime("%Y-%m-%d %H:%M"),
+                         _team_key(g["homeName"]), _team_key(g["awayName"]), line))
+        except (ValueError, TypeError, KeyError, OverflowError, OSError):
+            continue
+    return datetime.now(KST).isoformat(timespec="minutes"), rows
+
+
+@router.get("/api/winter/line")
+def winter_line(league: Literal["kbl", "nba", "kovo", "wkovo"], day: date, game_id: int):
+    today = datetime.now(KST).date()
+    if not 2020 <= day.year <= today.year + 1:
+        raise HTTPException(422, "지원하지 않는 시즌입니다.")
+    result = dict(league=league, day=day, gameId=game_id, line=None)
+    try:
+        games = summarize(league, day, _daum(league, day, today))
+        game = next((g for g in games if g["gameId"] == game_id), None)
+        if not game or game["time"] == "미정":
+            return result
+        h, a = (_team_key(game[key]["name"]) for key in ("home", "away"))
+        if not h or not a or h == a:
+            return result
+        target = f"{day} {game['time']}"
+        code = BETMAN_LEAGUES[league]
+        period = int(time() // 180)
+        matches = []
+        for lg, number in _rounds(day, period):
+            if lg != code:
+                continue
+            checked, rows = _round_lines(number, period)
+            for name, when, home, away, value in rows:
+                if name == code and when == target and home.startswith(h) and away.startswith(a):
+                    matches.append(dict(line=value, round=number, checkedAt=checked))
+        if len(matches) == 1:
+            result.update(matches[0])
+        return result
+    except FETCH_ERRORS as exc:
+        logger.warning("winter line league=%s day=%s error=%s", league, day, type(exc).__name__)
+        raise HTTPException(502, "기준점을 확인할 수 없습니다.") from exc
+
+
 # Optional details are fetched only for the selected game. Missing data never
 # prevents loading the schedule. Keep trimmed box scores instead of play-by-play.
 DETAIL_POOL = ThreadPoolExecutor(max_workers=4)
@@ -339,3 +430,149 @@ def winter_details(league: Literal["kbl", "nba", "kovo", "wkovo"], day: date, ga
     except FETCH_ERRORS as exc:
         logger.warning("winter details %s %s: %s", league, game_id, type(exc).__name__)
         raise HTTPException(502, "세부 기록을 불러오지 못했습니다.") from exc
+
+
+# 경기 요약 — 분석용 경기 전 통계와 분리해 확정된 경기 결과만 내보낸다.
+RECAP_CODES = {"KBL": "kbl", "NBA": "nba", "VL": "kovo", "WVL": "wkovo", "KBO": "kbo"}
+
+
+def _score(value):
+    text = str(value).strip().rstrip("xX")
+    return int(text) if text.isdecimal() else None
+
+
+def _recap_side(row, side, league, final):
+    entry = row.get(side) or {}
+    team = entry.get("team") or {}
+    result = {"name": team.get("shortNameKo") or team.get("nameKo") or "미정"}
+    if not final:
+        return result
+    line = row.get(side + "Score") or {}
+    score = _score(entry.get("result"))
+    if score is None:
+        score = _score(line.get("run" if league == "kbo" else "total"))
+    result["score"] = score
+    if league == "kbo":
+        parts = (line.get("inning") or "").split(",") if line.get("inning") else []
+        result.update(hits=_score(line.get("hit")), errors=_score(line.get("error")))
+    elif league in ("kovo", "wkovo"):
+        parts = [line.get(f"set{i}") for i in range(1, 6)]
+    else:
+        parts = [line.get(f"quarter{i}") for i in range(1, 5)]
+        if line.get("extra") is not None:
+            parts.append(line["extra"])
+    result["parts"] = [_score(s) for s in parts]
+    return result
+
+
+@lru_cache(maxsize=96)
+def _daum_recaps(ymd, period):
+    doc = _get_json("https://sports.daum.net/api/arms/SPORTS_GAME_LIST",
+                    leagueCode=",".join(RECAP_CODES).lower(), fromDate=ymd, toDate=ymd,
+                    pageSize=100)["document"]
+    if len(doc["list"]) < doc["pagingInfo"]["totalCount"]:
+        raise ValueError("Incomplete results")
+    games = []
+    for row in doc["list"]:
+        league = RECAP_CODES.get(row["league"]["leagueCode"])
+        if not league or row["startDate"] != ymd:
+            continue
+        state = row.get("gameStatus")
+        if state in ("CANCEL", "CANCELED", "CANCELLED", "POSTPONE", "POSTPONED", "SUSPENDED") or (
+                row.get("finalResultType") in ("CANCEL", "POSTPONE", "SUSPENDED")):
+            status = "cancelled"
+        elif state == "END":
+            status = "final"
+        else:
+            status = "upcoming" if state == "BEFORE" else "live"
+        home, away = [_recap_side(row, side, league, status == "final") for side in ("home", "away")]
+        if status == "final":
+            if home["score"] is None or away["score"] is None:
+                status = "waiting"
+            elif league in ("kovo", "wkovo"):
+                length = home["score"] + away["score"]
+                if max(home["score"], away["score"]) != 3 or length > 5:
+                    status = "waiting"
+                for team in (home, away):
+                    team["parts"] = team["parts"][:length]
+            elif league != "kbo" and home["score"] == away["score"]:
+                status = "waiting"
+        clock = row.get("startTime") or ""
+        games.append({"id": row["gameId"], "league": league, "status": status,
+                      "time": f"{clock[:2]}:{clock[2:4]}" if len(clock) >= 4 else "",
+                      "venue": (row.get("field") or {}).get("nameKo") or "",
+                      "home": home, "away": away})
+    return games
+
+
+@lru_cache(maxsize=48)
+def _npb_recaps(ymd, period):
+    import npb_stats as npb
+    games = []
+    for i, row in enumerate(npb.get_games(ymd)):
+        status = {"종료": "final", "진행중": "live", "예정": "upcoming",
+                  "취소": "cancelled"}.get(row.get("status"), "waiting")
+        game = {"id": i, "league": "npb", "venue": row.get("stadium") or "",
+                "time": row.get("time") or ""}
+        for side in ("home", "away"):
+            score = _score(row.get("score_" + side))
+            game[side] = {"name": row[side], "score": score, "code": row[side + "_code"]}
+            if status == "final" and score is None:
+                status = "waiting"
+        game["status"] = status
+        games.append(game)
+    return games
+
+
+def _recap_date(day):
+    today = datetime.now(KST).date()
+    if not 2020 <= day.year <= today.year + 1:
+        raise HTTPException(422, "지원하지 않는 날짜입니다.")
+    return day.strftime("%Y%m%d"), int(time() // (120 if day >= today - timedelta(days=1) else 21600))
+
+
+@router.get("/api/recaps")
+def daily_recaps(day: date, source: Literal["daum", "npb"] = "daum"):
+    ymd, period = _recap_date(day)
+    try:
+        loader = _npb_recaps if source == "npb" else _daum_recaps
+        return {"day": day, "source": source, "games": loader(ymd, period)}
+    except FETCH_ERRORS as exc:
+        logger.warning("recaps %s %s: %s", source, ymd, type(exc).__name__)
+        raise HTTPException(502, "경기 결과를 불러오지 못했습니다.") from exc
+
+
+@router.get("/api/recaps/npb")
+def npb_linescore(day: date, game_id: int):
+    """Fetch the official inning table only when a reader expands this game."""
+    import npb_stats as npb
+    import re
+    from lxml import html
+    ymd, period = _recap_date(day)
+    try:
+        games = _npb_recaps(ymd, period)
+        if not 0 <= game_id < len(games) or games[game_id]["status"] != "final":
+            raise HTTPException(404, "종료된 경기가 아닙니다.")
+        game = games[game_id]
+        listing = html.fromstring(npb.fetch(f"{npb.BASE}/bis/{ymd[:4]}/games/gm{ymd}.html", npb.TTL_SCHEDULE))
+        links = listing.xpath('//div[contains(@class,"game_result")]//a[.//div[@class="unit"]]/@href')
+        prefix = f"/scores/{ymd[:4]}/{ymd[4:]}/"
+        if game_id >= len(links) or not re.fullmatch(prefix + r"[a-z]{1,2}-[a-z]{1,2}-[0-9]+/", links[game_id]):
+            raise ValueError("Missing scorecard")
+        url = links[game_id]
+        if not url.startswith(prefix + game["home"]["code"] + "-" + game["away"]["code"] + "-"):
+            raise ValueError("Teams do not match")
+        doc = html.fromstring(npb.fetch(npb.BASE + url))
+        rows = doc.xpath('//table[@id="tablefix_ls"]//tr[td]')
+        if len(rows) < 3:
+            raise ValueError("Missing innings")
+        out = {"url": npb.BASE + url}
+        for key, row in zip(("away", "home"), rows[-2:]):
+            values = [_score(cell.text_content()) for cell in row.xpath("./td")]
+            if len(values) <= 3 or values[-3] != game[key]["score"]:
+                raise ValueError("Score does not match")
+            out[key] = {"parts": values[:-3], "hits": values[-2], "errors": values[-1]}
+        return out
+    except FETCH_ERRORS as exc:
+        raise HTTPException(502, "이닝별 기록을 확인할 수 없습니다.") from exc
+
