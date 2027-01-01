@@ -82,7 +82,7 @@ def handle_error(e: Exception, sport_name: str):
 # API-Football (Pro) — 2026 월드컵 일정/세부지표의 1순위 소스.
 # 키는 환경변수 API_FOOTBALL_KEY 로만 주입(클라이언트 노출 금지). 미설정/오류 시 FIFA 폴백.
 # ──────────────────────────────────────────────────────────────────────────
-API_FOOTBALL_KEY = os.getenv("API_FOOTBALL_KEY", "56b655b93ba83e349f606c0e8d70d72a")
+API_FOOTBALL_KEY = os.getenv("API_FOOTBALL_KEY", "").strip()
 API_FOOTBALL_BASE = "https://v3.football.api-sports.io"
 WORLDCUP_AF = {"league": 1, "season": 2026}  # league 1 = FIFA World Cup
 
